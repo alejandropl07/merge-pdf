@@ -4,7 +4,11 @@ import multer from 'multer';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { exec } from 'child_process';
+import { promisify } from 'util';
 import { PDFDocument } from 'pdf-lib';
+
+const execAsync = promisify(exec);
 
 // Importación dinámica de pdfjs-dist para evitar problemas de compatibilidad
 let pdfjsLib = null;
@@ -42,9 +46,17 @@ app.post('/api/unlock-pdf', upload.single('pdf'), async (req, res) => {
     const password = req.body.password || '';
     filePath = req.file.path;
 
-    // Leer el archivo PDF y convertir a Uint8Array
+    // Leer el archivo PDF
     const pdfBuffer = fs.readFileSync(filePath);
-    const pdfData = new Uint8Array(pdfBuffer);
+    
+    // Validar que el archivo sea un PDF (debe empezar con %PDF)
+    const header = pdfBuffer.toString('ascii', 0, 4);
+    if (header !== '%PDF') {
+      throw new Error('El archivo no es un PDF válido');
+    }
+    
+    // Convertir a Uint8Array para ambas bibliotecas
+    let pdfData = new Uint8Array(pdfBuffer);
 
     try {
       // Cargar pdfjs-dist dinámicamente si no está cargado
@@ -69,16 +81,83 @@ app.post('/api/unlock-pdf', upload.single('pdf'), async (req, res) => {
       }
 
       // Si llegamos aquí, la contraseña es correcta (o el PDF no tiene contraseña)
-      // Ahora intentamos cargar con pdf-lib usando ignoreEncryption
+      // Verificamos si el PDF realmente está encriptado
+      const isEncrypted = pdfDoc.isEncrypted;
+      
+      let unlockedPdfPath = filePath;
+      
+      // Si el PDF está encriptado, usamos qpdf para desencriptarlo primero
+      if (isEncrypted && password) {
+        try {
+          // Crear un archivo temporal para el PDF desencriptado
+          const unlockedFilePath = path.join(path.dirname(filePath), `unlocked_${Date.now()}.pdf`);
+          
+          // Usar qpdf para desencriptar el PDF
+          // Usar --password-file o pasar la contraseña de forma segura
+          // Escapar la contraseña para evitar problemas con caracteres especiales
+          const escapedPassword = password.replace(/"/g, '\\"').replace(/\$/g, '\\$');
+          const qpdfCommand = `qpdf --password="${escapedPassword}" --decrypt "${filePath}" "${unlockedFilePath}"`;
+          
+          try {
+            await execAsync(qpdfCommand, {
+              maxBuffer: 10 * 1024 * 1024, // 10MB buffer
+            });
+            
+            // Verificar que el archivo desencriptado se creó correctamente
+            if (!fs.existsSync(unlockedFilePath)) {
+              throw new Error('qpdf no pudo crear el archivo desencriptado');
+            }
+            
+            // Usar el archivo desencriptado
+            unlockedPdfPath = unlockedFilePath;
+            
+            // Leer el PDF desencriptado
+            const unlockedBuffer = fs.readFileSync(unlockedPdfPath);
+            pdfData = new Uint8Array(unlockedBuffer);
+            
+            // Limpiar el archivo original (ya no lo necesitamos)
+            if (fs.existsSync(filePath)) {
+              fs.unlinkSync(filePath);
+            }
+          } catch (qpdfError) {
+            // Si qpdf no está instalado o hay un error
+            if (qpdfError.code === 'ENOENT' || qpdfError.message?.includes('qpdf')) {
+              throw new Error(
+                'qpdf no está instalado. Por favor instálalo:\n' +
+                'Windows: Descarga desde https://qpdf.sourceforge.io/ o usa: choco install qpdf\n' +
+                'Linux: sudo apt-get install qpdf o sudo yum install qpdf\n' +
+                'macOS: brew install qpdf\n\n' +
+                'Error: ' + (qpdfError.message || 'qpdf no encontrado')
+              );
+            }
+            
+            // Si la contraseña es incorrecta en qpdf
+            if (qpdfError.stderr?.includes('password') || qpdfError.stderr?.includes('incorrect')) {
+              throw new Error('Contraseña incorrecta');
+            }
+            
+            throw new Error('Error al desencriptar con qpdf: ' + (qpdfError.message || qpdfError.stderr || 'Desconocido'));
+          }
+        } catch (qpdfProcessError) {
+          throw qpdfProcessError;
+        }
+      }
+      
+      // Ahora intentamos cargar con pdf-lib (ya desencriptado si era necesario)
       let originalPdf;
       try {
-        originalPdf = await PDFDocument.load(pdfData, {
-          ignoreEncryption: true,
-        });
-      } catch (pdfLibError) {
-        // Si pdf-lib no puede cargar incluso con ignoreEncryption,
-        // el PDF podría tener una protección muy fuerte
-        throw new Error('No se pudo desbloquear el PDF. El archivo puede tener una protección muy fuerte.');
+        originalPdf = await PDFDocument.load(pdfData);
+      } catch (firstError) {
+        // Si falla, intentamos con ignoreEncryption como último recurso
+        try {
+          originalPdf = await PDFDocument.load(pdfData, {
+            ignoreEncryption: true,
+          });
+        } catch (secondError) {
+          throw new Error(
+            'No se pudo procesar el PDF después de desencriptarlo. Error: ' + (secondError.message || 'Desconocido')
+          );
+        }
       }
 
       // Crear un nuevo PDF sin protección
@@ -108,9 +187,12 @@ app.post('/api/unlock-pdf', upload.single('pdf'), async (req, res) => {
       // Generar el PDF desbloqueado
       const pdfBytes = await unlockedPdf.save();
 
-      // Limpiar archivo temporal
+      // Limpiar archivos temporales
       if (fs.existsSync(filePath)) {
         fs.unlinkSync(filePath);
+      }
+      if (unlockedPdfPath !== filePath && fs.existsSync(unlockedPdfPath)) {
+        fs.unlinkSync(unlockedPdfPath);
       }
 
       // Enviar el PDF como respuesta
@@ -118,10 +200,24 @@ app.post('/api/unlock-pdf', upload.single('pdf'), async (req, res) => {
       res.setHeader('Content-Disposition', 'attachment; filename="pdf-desbloqueado.pdf"');
       res.send(Buffer.from(pdfBytes));
     } catch (error) {
-      // Limpiar archivo temporal en caso de error
+      // Limpiar archivos temporales en caso de error
       if (filePath && fs.existsSync(filePath)) {
-        fs.unlinkSync(filePath);
+        try {
+          fs.unlinkSync(filePath);
+        } catch (e) {
+          // Ignorar errores al limpiar
+        }
       }
+      
+      // Limpiar archivo desencriptado si existe
+      const unlockedFiles = fs.readdirSync(path.dirname(filePath) || 'uploads').filter(f => f.startsWith('unlocked_'));
+      unlockedFiles.forEach(file => {
+        try {
+          fs.unlinkSync(path.join(path.dirname(filePath) || 'uploads', file));
+        } catch (e) {
+          // Ignorar errores al limpiar
+        }
+      });
 
       if (error.message?.includes('Contraseña incorrecta') || error.message?.includes('password')) {
         return res.status(400).json({ 
